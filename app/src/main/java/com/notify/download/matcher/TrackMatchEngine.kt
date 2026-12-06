@@ -94,6 +94,13 @@ object TrackMatchEngine {
 
         for (candidate in candidates) {
             val score = scoreCandidate(spotifyTrack, candidate)
+            val candDelta = abs(candidate.durationMs - spotifyTrack.durationMs)
+            try {
+                android.util.Log.d(
+                    "SearchDebug",
+                    "TrackMatchEngine expected=\"${spotifyTrack.title}\" artist=\"${spotifyTrack.primaryArtist}\" cand=\"${candidate.title}\" ch=\"${candidate.channelTitle}\" deltaMs=$candDelta score=${"%.3f".format(score)} passThreshold=${score >= 0.60f && candDelta < 20_000L}"
+                )
+            } catch (_: Throwable) {}
             if (score > highestScore) {
                 highestScore = score
                 bestCandidate = candidate

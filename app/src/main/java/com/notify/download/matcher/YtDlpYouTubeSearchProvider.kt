@@ -102,6 +102,9 @@ class YtDlpYouTubeSearchProvider(
             }
 
             Log.d(TAG, "Found ${candidates.size} YouTube search candidates for '$query'")
+            try {
+                Log.d("SearchDebug", "provider=YtDlp query=\"$query\" rawCount=${candidates.size} limit=$sanitizedLimit first10=${candidates.take(10).map { "${it.title} [${it.channelTitle ?: "?"} | ${it.durationMs}ms]" }}")
+            } catch (_: Throwable) {}
             Result.success(candidates)
         } catch (e: Exception) {
             Log.e(TAG, "YouTube search failed for query: $query", e)

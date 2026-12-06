@@ -474,11 +474,13 @@ class OnlineSearchViewModel(
 
         lastSubmittedQuery = trimmed
         val normalizedKey = trimmed.lowercase().replace(Regex("\\s+"), " ")
+        try { Log.d("SearchDebug", "searchOnline query=\"$trimmed\" normalized=\"$normalizedKey\"") } catch (_: Throwable) {}
 
         // 1. In-process session cache hit: return immediately without any IO
         val sessionCached = sessionCache.get(normalizedKey)
         if (sessionCached != null) {
             logD("Session cache hit for \"$trimmed\": ${sessionCached.size} candidates")
+            try { Log.d("SearchDebug", "sessionCacheHit=true query=\"$trimmed\" count=${sessionCached.size} first10=${sessionCached.take(10).map { it.title }}") } catch (_: Throwable) {}
             _uiState.value = if (sessionCached.isEmpty()) {
                 OnlineSearchUiState.Empty(trimmed)
             } else {
@@ -619,6 +621,9 @@ class OnlineSearchViewModel(
         }
 
         val primaryCandidates = innerTubeResult?.getOrNull()
+        try {
+            Log.d("SearchDebug", "fetchCandidates InnerTube query=\"$trimmed\" rawCount=${primaryCandidates?.size ?: -1} limit=$SEARCH_LIMIT first10=${primaryCandidates?.take(10)?.map { "${it.title} (${it.channelTitle})" }}")
+        } catch (_: Throwable) {}
         if (innerTubeResult != null && innerTubeResult.isSuccess && !primaryCandidates.isNullOrEmpty()) {
             logD("InnerTube succeeded with ${primaryCandidates.size} candidates for \"$trimmed\"")
             return prioritizeCleanCandidates(trimmed, primaryCandidates)
@@ -678,6 +683,9 @@ class OnlineSearchViewModel(
 
         val fallbackCandidates = fallbackResult.getOrThrow()
         logD("Fallback search request #$requestId succeeded with ${fallbackCandidates.size} candidates")
+        try {
+            Log.d("SearchDebug", "fetchCandidates YtDlp query=\"$trimmed\" rawCount=${fallbackCandidates.size} limit=$SEARCH_LIMIT first10=${fallbackCandidates.take(10).map { "${it.title} (${it.channelTitle})" }}")
+        } catch (_: Throwable) {}
         return prioritizeCleanCandidates(trimmed, fallbackCandidates)
     }
 
@@ -690,13 +698,15 @@ class OnlineSearchViewModel(
 
         for (candidate in candidates) {
             val titleLower = candidate.title.lowercase()
-            val hasUnrequestedModifier = MODIFIER_WORDS.any { mod ->
+            val matchedMods = MODIFIER_WORDS.filter { mod ->
                 titleLower.contains(mod) && !activeQueryModifiers.contains(mod)
             }
-            if (hasUnrequestedModifier) {
+            if (matchedMods.isNotEmpty()) {
                 modifiedCandidates.add(candidate)
+                try { Log.d("SearchDebug", "prioritizeCleanCandidates query=\"$query\" candidate=\"${candidate.title}\" action=DEMOTED reason=unrequested_modifier($matchedMods)") } catch (_: Throwable) {}
             } else {
                 cleanCandidates.add(candidate)
+                try { Log.d("SearchDebug", "prioritizeCleanCandidates query=\"$query\" candidate=\"${candidate.title}\" action=KEPT_CLEAN") } catch (_: Throwable) {}
             }
         }
 

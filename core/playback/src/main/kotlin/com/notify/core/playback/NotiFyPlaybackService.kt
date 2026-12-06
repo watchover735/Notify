@@ -2,6 +2,7 @@ package com.notify.core.playback
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.util.Log
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -37,15 +38,58 @@ class NotiFyPlaybackService : MediaLibraryService() {
     private val serviceJob = SupervisorJob()
     private val serviceScope = CoroutineScope(serviceJob + Dispatchers.Main)
 
+    private fun transitionReasonName(reason: Int): String = when (reason) {
+        Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT -> "REPEAT"
+        Player.MEDIA_ITEM_TRANSITION_REASON_AUTO -> "AUTO"
+        Player.MEDIA_ITEM_TRANSITION_REASON_SEEK -> "SEEK"
+        Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED -> "PLAYLIST_CHANGED"
+        else -> "UNKNOWN($reason)"
+    }
+
+    private fun playbackStateName(state: Int): String = when (state) {
+        Player.STATE_IDLE -> "IDLE"
+        Player.STATE_BUFFERING -> "BUFFERING"
+        Player.STATE_READY -> "READY"
+        Player.STATE_ENDED -> "ENDED"
+        else -> "UNKNOWN($state)"
+    }
+
+    private fun repeatModeName(mode: Int?): String = when (mode) {
+        Player.REPEAT_MODE_OFF -> "OFF"
+        Player.REPEAT_MODE_ONE -> "ONE"
+        Player.REPEAT_MODE_ALL -> "ALL"
+        else -> "UNKNOWN($mode)"
+    }
+
     private val playerListener = object : Player.Listener {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            val p = player
+            try {
+                Log.i(
+                    "RepeatDebug",
+                    "Service.onMediaItemTransition reason=${transitionReasonName(reason)} newMediaId=${mediaItem?.mediaId} playerIdx=${p?.currentMediaItemIndex} mediaCount=${p?.mediaItemCount} repeat=${repeatModeName(p?.repeatMode)} shuffle=${p?.shuffleModeEnabled}"
+                )
+            } catch (_: Throwable) {}
             delegate?.onMediaItemTransition(mediaItem, reason)
             SleepTimerManager.onMediaItemTransition(reason)
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
+            val p = player
+            try {
+                Log.i(
+                    "RepeatDebug",
+                    "Service.onPlaybackStateChanged state=${playbackStateName(playbackState)} mediaId=${p?.currentMediaItem?.mediaId} idx=${p?.currentMediaItemIndex} count=${p?.mediaItemCount} hasNext=${p?.hasNextMediaItem()} repeat=${repeatModeName(p?.repeatMode)} shuffle=${p?.shuffleModeEnabled} posMs=${p?.currentPosition} durMs=${p?.duration}"
+                )
+            } catch (_: Throwable) {}
             delegate?.onPlaybackStateChanged(playbackState)
             SleepTimerManager.onPlaybackStateChanged(playbackState)
+        }
+
+        override fun onRepeatModeChanged(repeatMode: Int) {
+            try {
+                Log.w("RepeatDebug", "Service.onRepeatModeChanged repeat=${repeatModeName(repeatMode)}")
+            } catch (_: Throwable) {}
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -53,16 +97,36 @@ class NotiFyPlaybackService : MediaLibraryService() {
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            val p = player
+            try {
+                Log.e(
+                    "RepeatDebug",
+                    "Service.onPlayerError code=${error.errorCode}(${error.errorCodeName}) msg=${error.message} mediaId=${p?.currentMediaItem?.mediaId} idx=${p?.currentMediaItemIndex} posMs=${p?.currentPosition} durMs=${p?.duration}"
+                )
+            } catch (_: Throwable) {}
             delegate?.onPlayerError(error)
         }
     }
 
     private val librarySessionCallback = object : MediaLibrarySession.Callback {
+        override fun onConnect(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo
+        ): MediaSession.ConnectionResult {
+            try {
+                Log.i("AutoSearchDebug", "onConnect package=${controller.packageName} uid=${controller.uid}")
+            } catch (_: Throwable) {}
+            return super.onConnect(session, controller)
+        }
+
         override fun onGetLibraryRoot(
             session: MediaLibrarySession,
             browser: MediaSession.ControllerInfo,
             params: LibraryParams?
         ): ListenableFuture<LibraryResult<MediaItem>> {
+            try {
+                Log.i("AutoSearchDebug", "onGetLibraryRoot browser=${browser.packageName} rootHints=${params?.extras?.keySet()}")
+            } catch (_: Throwable) {}
             val rootFuture = delegate?.onGetLibraryRoot(session, browser, params)
             if (rootFuture != null) return rootFuture
 
@@ -115,6 +179,54 @@ class NotiFyPlaybackService : MediaLibraryService() {
             if (subFuture != null) return subFuture
 
             return Futures.immediateFuture(LibraryResult.ofVoid())
+        }
+
+        override fun onSearch(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            query: String,
+            params: LibraryParams?
+        ): ListenableFuture<LibraryResult<Void>> {
+            val startMs = System.currentTimeMillis()
+            try {
+                Log.i("AutoSearchDebug", "onSearch received query=\"$query\" browser=${browser.packageName} extrasKeys=${params?.extras?.keySet()} -> delegating to super (not implemented; notifySearchResultChanged NOT called)")
+            } catch (_: Throwable) {}
+            val resultFuture = super.onSearch(session, browser, query, params)
+            resultFuture.addListener({
+                val elapsed = System.currentTimeMillis() - startMs
+                try {
+                    val res = resultFuture.get()
+                    Log.w("AutoSearchDebug", "onSearch completed query=\"$query\" elapsedMs=$elapsed resultCode=${res.resultCode}")
+                } catch (e: Throwable) {
+                    Log.e("AutoSearchDebug", "onSearch future error query=\"$query\" elapsedMs=$elapsed err=${e.message}", e)
+                }
+            }, com.google.common.util.concurrent.MoreExecutors.directExecutor())
+            return resultFuture
+        }
+
+        override fun onGetSearchResult(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            query: String,
+            page: Int,
+            pageSize: Int,
+            params: LibraryParams?
+        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+            val startMs = System.currentTimeMillis()
+            try {
+                Log.i("AutoSearchDebug", "onGetSearchResult received query=\"$query\" page=$page pageSize=$pageSize browser=${browser.packageName}")
+            } catch (_: Throwable) {}
+            val resultFuture = super.onGetSearchResult(session, browser, query, page, pageSize, params)
+            resultFuture.addListener({
+                val elapsed = System.currentTimeMillis() - startMs
+                try {
+                    val res = resultFuture.get()
+                    Log.w("AutoSearchDebug", "onGetSearchResult returned query=\"$query\" elapsedMs=$elapsed resultCode=${res.resultCode} count=${res.value?.size ?: 0}")
+                } catch (e: Throwable) {
+                    Log.e("AutoSearchDebug", "onGetSearchResult error query=\"$query\" elapsedMs=$elapsed err=${e.message}", e)
+                }
+            }, com.google.common.util.concurrent.MoreExecutors.directExecutor())
+            return resultFuture
         }
 
         override fun onSetMediaItems(

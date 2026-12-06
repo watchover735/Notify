@@ -267,17 +267,20 @@ class ResolvedStreamProviderChain(
                 val hasMatch = expectedModifiers.any { it in candidateModifiers }
                 if (!hasMatch) {
                     logW("CANDIDATE_REJECTED reason=MODIFIER_MISMATCH provider=$provider title=\"$candidateTitle\" expected=\"$expectedTitle\" detectedModifiers=$candidateModifiers")
+                    try { Log.d("SearchDebug", "filter=modifier_gate result=REJECTED reason=expected_modifier_missing provider=$provider title=\"$candidateTitle\" expected=\"$expectedTitle\" mods=$candidateModifiers") } catch (_: Throwable) {}
                     return false
                 }
                 val hasUnrequested = candidateModifiers.any { it !in expectedModifiers }
                 if (hasUnrequested) {
                     logW("CANDIDATE_REJECTED reason=MODIFIER_MISMATCH provider=$provider title=\"$candidateTitle\" expected=\"$expectedTitle\" detectedModifiers=$candidateModifiers")
+                    try { Log.d("SearchDebug", "filter=modifier_gate result=REJECTED reason=unrequested_modifier provider=$provider title=\"$candidateTitle\" expected=\"$expectedTitle\" mods=$candidateModifiers") } catch (_: Throwable) {}
                     return false
                 }
             } else {
                 // Rule 2: If expectedTitle has NO modifiers: candidate must NOT have ANY modifier
                 if (candidateModifiers.isNotEmpty()) {
                     logW("CANDIDATE_REJECTED reason=MODIFIER_MISMATCH provider=$provider title=\"$candidateTitle\" expected=\"$expectedTitle\" detectedModifiers=$candidateModifiers")
+                    try { Log.d("SearchDebug", "filter=modifier_gate result=REJECTED reason=unrequested_modifier provider=$provider title=\"$candidateTitle\" expected=\"$expectedTitle\" mods=$candidateModifiers") } catch (_: Throwable) {}
                     return false
                 }
             }
@@ -287,10 +290,12 @@ class ResolvedStreamProviderChain(
             val expectedLive = hasLivePattern(normExpectedWithArtist)
             if (candidateLive && !expectedLive) {
                 logW("CANDIDATE_REJECTED reason=MODIFIER_MISMATCH provider=$provider title=\"$candidateTitle\" expected=\"$expectedTitle\" detectedModifiers=[live]")
+                try { Log.d("SearchDebug", "filter=modifier_gate result=REJECTED reason=unrequested_live provider=$provider title=\"$candidateTitle\" expected=\"$expectedTitle\"") } catch (_: Throwable) {}
                 return false
             }
             if (expectedLive && !candidateLive) {
                 logW("CANDIDATE_REJECTED reason=MODIFIER_MISMATCH provider=$provider title=\"$candidateTitle\" expected=\"$expectedTitle\" detectedModifiers=[]")
+                try { Log.d("SearchDebug", "filter=modifier_gate result=REJECTED reason=expected_live_missing provider=$provider title=\"$candidateTitle\" expected=\"$expectedTitle\"") } catch (_: Throwable) {}
                 return false
             }
 
@@ -873,6 +878,7 @@ class ResolvedStreamProviderChain(
                 " expected=${expSec}s got=${gotSec}s delta=${deltaS}s" +
                 " lowerTol=${lowerToleranceMs / 1000}s upperTol=${upperToleranceMs / 1000}s" +
                 " isSnippet=$isSnippet confidence=$confTag")
+            try { Log.d("SearchDebug", "filter=duration_gate result=REJECTED provider=$providerName title=\"$streamTitle\" expected=${expSec}s got=${gotSec}s delta=${deltaS}s isSnippet=$isSnippet confidence=$confTag") } catch (_: Throwable) {}
             return false
         }
 

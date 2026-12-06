@@ -69,11 +69,17 @@ class InnerTubeYouTubeMusicSearchProvider(
         try {
             // Attempt 1: Fast song-filtered query
             var candidates = executeInnerTubeQuery(trimmed, SONGS_FILTER_PARAM, targetLimit)
+            try {
+                Log.d("SearchDebug", "provider=InnerTube(SONGS_FILTER) query=\"$trimmed\" rawCount=${candidates.size} limit=$targetLimit first10=${candidates.take(10).map { "${it.title} [${it.channelTitle ?: "?"} | ${it.durationMs}ms]" }}")
+            } catch (_: Throwable) {}
 
             // Attempt 2: If 0 candidates returned, try broad query without params
             if (candidates.isEmpty()) {
                 logD("Song-filtered query returned 0 candidates, attempting broad InnerTube query...")
                 candidates = executeInnerTubeQuery(trimmed, null, targetLimit)
+                try {
+                    Log.d("SearchDebug", "provider=InnerTube(BROAD) query=\"$trimmed\" rawCount=${candidates.size} limit=$targetLimit first10=${candidates.take(10).map { "${it.title} [${it.channelTitle ?: "?"} | ${it.durationMs}ms]" }}")
+                } catch (_: Throwable) {}
             }
 
             val elapsed = System.currentTimeMillis() - startTime
