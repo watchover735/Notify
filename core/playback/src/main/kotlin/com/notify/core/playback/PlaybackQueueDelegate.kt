@@ -117,6 +117,28 @@ interface PlaybackQueueDelegate {
     ): ListenableFuture<LibraryResult<Void>>? = null
 
     /**
+     * Handles MediaBrowser search initiation (Android Auto).
+     */
+    fun onSearch(
+        session: MediaLibraryService.MediaLibrarySession,
+        browser: MediaSession.ControllerInfo,
+        query: String,
+        params: MediaLibraryService.LibraryParams?
+    ): ListenableFuture<LibraryResult<Void>>? = null
+
+    /**
+     * Handles MediaBrowser paginated search result retrieval (Android Auto).
+     */
+    fun onGetSearchResult(
+        session: MediaLibraryService.MediaLibrarySession,
+        browser: MediaSession.ControllerInfo,
+        query: String,
+        page: Int,
+        pageSize: Int,
+        params: MediaLibraryService.LibraryParams?
+    ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>>? = null
+
+    /**
      * Handles setMediaItems from media browser / external controllers.
      */
     fun onSetMediaItems(

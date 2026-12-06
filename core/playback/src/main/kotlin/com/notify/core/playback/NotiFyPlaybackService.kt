@@ -189,9 +189,10 @@ class NotiFyPlaybackService : MediaLibraryService() {
         ): ListenableFuture<LibraryResult<Void>> {
             val startMs = System.currentTimeMillis()
             try {
-                Log.i("AutoSearchDebug", "onSearch received query=\"$query\" browser=${browser.packageName} extrasKeys=${params?.extras?.keySet()} -> delegating to super (not implemented; notifySearchResultChanged NOT called)")
+                Log.i("AutoSearchDebug", "onSearch received query=\"$query\" browser=${browser.packageName} extrasKeys=${params?.extras?.keySet()}")
             } catch (_: Throwable) {}
-            val resultFuture = super.onSearch(session, browser, query, params)
+            val resultFuture = delegate?.onSearch(session, browser, query, params)
+                ?: super.onSearch(session, browser, query, params)
             resultFuture.addListener({
                 val elapsed = System.currentTimeMillis() - startMs
                 try {
@@ -216,7 +217,8 @@ class NotiFyPlaybackService : MediaLibraryService() {
             try {
                 Log.i("AutoSearchDebug", "onGetSearchResult received query=\"$query\" page=$page pageSize=$pageSize browser=${browser.packageName}")
             } catch (_: Throwable) {}
-            val resultFuture = super.onGetSearchResult(session, browser, query, page, pageSize, params)
+            val resultFuture = delegate?.onGetSearchResult(session, browser, query, page, pageSize, params)
+                ?: super.onGetSearchResult(session, browser, query, page, pageSize, params)
             resultFuture.addListener({
                 val elapsed = System.currentTimeMillis() - startMs
                 try {

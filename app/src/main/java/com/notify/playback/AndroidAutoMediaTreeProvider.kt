@@ -1,7 +1,10 @@
 package com.notify.playback
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Bundle
 import android.util.Log
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -13,6 +16,7 @@ import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
 import com.notify.core.model.AudioSource
+import com.notify.core.model.DownloadBucket
 import com.notify.core.model.PlaybackOrigin
 import com.notify.core.model.ProviderId
 import com.notify.core.model.QueueEntry
@@ -25,11 +29,17 @@ import com.notify.download.db.NotiFyDatabase
 import com.notify.download.db.PlaylistEntity
 import com.notify.download.db.PlaylistRepository
 import com.notify.download.engine.OfflineDownloadManager
+import com.notify.download.matcher.InnerTubeYouTubeMusicSearchProvider
+import com.notify.download.matcher.OnlineCatalogSearchProvider
+import com.notify.download.matcher.YouTubeCandidate
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Android Auto / MediaBrowser content tree provider for NotiFy.
@@ -47,7 +57,9 @@ import kotlinx.coroutines.withContext
 class AndroidAutoMediaTreeProvider(
     private val context: Context,
     private val database: NotiFyDatabase = NotiFyDatabase.getInstance(context),
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val onlineSearchProvider: OnlineCatalogSearchProvider = InnerTubeYouTubeMusicSearchProvider(),
+    private val networkConnectedProvider: (() -> Boolean)? = null
 ) {
 
     companion object {
@@ -61,11 +73,26 @@ class AndroidAutoMediaTreeProvider(
         const val PREFIX_PLAYLIST = "playlist_"
         const val PREFIX_TRACK = "track_"
         const val PREFIX_DOWNLOAD = "download_"
+        const val PREFIX_SEARCH = "search_"
+
+        const val SEARCH_SUPPORTED_EXTRA = "android.media.browse.SEARCH_SUPPORTED"
+        const val MAX_SEARCH_RESULTS = 15
+        const val TOTAL_SEARCH_TIMEOUT_MS = 6_000L
+
+        private val VOICE_LEADING_PREFIXES = listOf(
+            "play the song ",
+            "play song ",
+            "play music ",
+            "listen to ",
+            "stream ",
+            "play "
+        )
     }
 
     private val playlistDao = database.playlistDao()
     private val offlineDownloadDao = database.offlineDownloadDao()
     private val downloadManager = OfflineDownloadManager(context)
+    private val searchCandidatesByVideoId = ConcurrentHashMap<String, YouTubeCandidate>()
 
     /**
      * Checks if [mediaId] originated from this content tree.
@@ -78,13 +105,27 @@ class AndroidAutoMediaTreeProvider(
                 mediaId == MEDIA_ID_PLAYLISTS ||
                 mediaId.startsWith(PREFIX_PLAYLIST) ||
                 mediaId.startsWith(PREFIX_TRACK) ||
-                mediaId.startsWith(PREFIX_DOWNLOAD)
+                mediaId.startsWith(PREFIX_DOWNLOAD) ||
+                mediaId.startsWith(PREFIX_SEARCH)
     }
 
     /**
-     * Builds root MediaItem for Android Auto.
+     * Builds root MediaItem for Android Auto and advertises SEARCH_SUPPORTED = true.
      */
     fun getRoot(params: MediaLibraryService.LibraryParams?): ListenableFuture<LibraryResult<MediaItem>> {
+        val extras = Bundle(params?.extras ?: Bundle.EMPTY).apply {
+            putBoolean(SEARCH_SUPPORTED_EXTRA, true)
+        }
+        val rootParams = MediaLibraryService.LibraryParams.Builder()
+            .setExtras(extras)
+            .apply {
+                if (params != null) {
+                    setRecent(params.isRecent)
+                    setOffline(params.isOffline)
+                    setSuggested(params.isSuggested)
+                }
+            }
+            .build()
         val rootItem = MediaItem.Builder()
             .setMediaId(MEDIA_ID_ROOT)
             .setMediaMetadata(
@@ -96,7 +137,200 @@ class AndroidAutoMediaTreeProvider(
                     .build()
             )
             .build()
-        return Futures.immediateFuture(LibraryResult.ofItem(rootItem, params))
+        return Futures.immediateFuture(LibraryResult.ofItem(rootItem, rootParams))
+    }
+
+    fun cleanVoiceAndSpecialQuery(rawQuery: String): String {
+        var normalized = rawQuery.trim().replace(Regex("\\s+"), " ")
+        if (normalized.isBlank()) return ""
+
+        val lower = normalized.lowercase()
+        for (prefix in VOICE_LEADING_PREFIXES) {
+            if (lower.startsWith(prefix) && normalized.length > prefix.length) {
+                normalized = normalized.substring(prefix.length).trim()
+                break
+            }
+        }
+        // Voice pattern "play Sahiba by Aditya Rikhari" -> "Sahiba Aditya Rikhari"
+        normalized = normalized.replace(Regex("(?i)\\s+by\\s+"), " ")
+        // Keep Unicode letters/digits/whitespace; strip isolated punctuation
+        normalized = normalized.replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return normalized
+    }
+
+    private fun isDeviceOnline(): Boolean {
+        networkConnectedProvider?.let { return it() }
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        val activeNetwork = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(activeNetwork) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    suspend fun searchLocalItemsOnly(rawQuery: String): List<MediaItem> = withContext(ioDispatcher) {
+        val cleaned = cleanVoiceAndSpecialQuery(rawQuery)
+        if (cleaned.count { it.isLetterOrDigit() } < 2) return@withContext emptyList()
+        searchLocalItems(cleaned).take(MAX_SEARCH_RESULTS)
+    }
+
+    /**
+     * Executes Android Auto search: Room library/PINNED downloads FIRST, then InnerTube within [TOTAL_SEARCH_TIMEOUT_MS].
+     * Smart-cached (`SMART_OFFLINE`) entries are never exposed in Auto search lists or downloads.
+     */
+    suspend fun searchItems(rawQuery: String): List<MediaItem> = withContext(ioDispatcher) {
+        val cleaned = cleanVoiceAndSpecialQuery(rawQuery)
+        val wordCharsCount = cleaned.count { it.isLetterOrDigit() }
+        if (wordCharsCount < 2) {
+            return@withContext emptyList()
+        }
+
+        val startMs = System.currentTimeMillis()
+        val online = isDeviceOnline()
+        try {
+            Log.i("AutoSearchDebug", "provider start query=\"$cleaned\" raw=\"$rawQuery\" offline=${!online}")
+        } catch (_: Throwable) {}
+
+        val localItems = searchLocalItems(cleaned)
+        val combined = mutableListOf<MediaItem>()
+        val seenTitleArtist = mutableSetOf<String>()
+        for (item in localItems) {
+            if (combined.size >= MAX_SEARCH_RESULTS) break
+            combined.add(item)
+            val key = "${item.mediaMetadata.title?.toString()?.lowercase()?.trim()}|${item.mediaMetadata.artist?.toString()?.lowercase()?.trim()}"
+            seenTitleArtist.add(key)
+        }
+
+        var onlineCount = 0
+        val elapsedSoFar = System.currentTimeMillis() - startMs
+        val remainingBudgetMs = (TOTAL_SEARCH_TIMEOUT_MS - elapsedSoFar).coerceAtLeast(0L)
+
+        if (online && combined.size < MAX_SEARCH_RESULTS && remainingBudgetMs > 0L) {
+            val onlineCandidates = try {
+                withTimeoutOrNull(remainingBudgetMs) {
+                    onlineSearchProvider.search(cleaned, limit = MAX_SEARCH_RESULTS).getOrNull()
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Log.w(TAG, "Online search failed in Auto search; falling back to local only: ${e.message}")
+                null
+            }.orEmpty()
+
+            if (searchCandidatesByVideoId.size > 200) {
+                searchCandidatesByVideoId.clear()
+            }
+            for (cand in onlineCandidates) {
+                if (combined.size >= MAX_SEARCH_RESULTS) break
+                val titleArtistKey = "${cand.title.lowercase().trim()}|${cand.channelTitle?.lowercase()?.trim().orEmpty()}"
+                if (!seenTitleArtist.add(titleArtistKey)) continue
+                searchCandidatesByVideoId[cand.videoId] = cand
+                combined.add(buildOnlineSearchMediaItem(cand))
+                onlineCount++
+            }
+        }
+
+        val totalElapsed = System.currentTimeMillis() - startMs
+        try {
+            Log.i(
+                "AutoSearchDebug",
+                "provider end query=\"$cleaned\" localCount=${localItems.size} onlineCount=$onlineCount totalCount=${combined.size} elapsedMs=$totalElapsed"
+            )
+        } catch (_: Throwable) {}
+
+        combined
+    }
+
+    private suspend fun searchLocalItems(cleanedQuery: String): List<MediaItem> {
+        val tokens = cleanedQuery.lowercase().split(" ").filter { it.isNotBlank() }
+        if (tokens.isEmpty()) return emptyList()
+
+        fun matches(title: String, artist: String, album: String?): Boolean {
+            val haystack = "${title.lowercase()} ${artist.lowercase()} ${album?.lowercase().orEmpty()}"
+            return tokens.all { haystack.contains(it) }
+        }
+
+        val results = mutableListOf<MediaItem>()
+        val seenTrackIds = mutableSetOf<String>()
+
+        // 1. User-initiated PINNED completed downloads ONLY (never SMART_OFFLINE cache)
+        val pinnedDownloads = offlineDownloadDao.getCompletedDownloads()
+            .filter { it.bucket == DownloadBucket.PINNED.name }
+        if (pinnedDownloads.isNotEmpty()) {
+            val trackMap = database.trackDao()
+                .getTracksByIds(pinnedDownloads.map { it.trackId }.distinct())
+                .associateBy { it.id }
+            for (dl in pinnedDownloads) {
+                if (results.size >= MAX_SEARCH_RESULTS) break
+                val trackEntity = trackMap[dl.trackId] ?: continue
+                if (matches(trackEntity.title, trackEntity.artist, trackEntity.album)) {
+                    if (seenTrackIds.add(dl.trackId)) {
+                        results.add(buildDownloadTrackItem(dl))
+                    }
+                }
+            }
+        }
+
+        // 2. Liked Songs & user playlists
+        val allPlaylists = playlistDao.getAllPlaylists()
+        // Prioritize Liked Songs first, then other playlists by modified time
+        val orderedPlaylists = allPlaylists.sortedBy {
+            if (it.playlistId == PlaylistRepository.LIKED_SONGS_PLAYLIST_ID) 0 else 1
+        }
+        for (playlist in orderedPlaylists) {
+            if (results.size >= MAX_SEARCH_RESULTS) break
+            val entries = playlistDao.getPlaylistEntries(playlist.playlistId)
+            for (entry in entries) {
+                if (results.size >= MAX_SEARCH_RESULTS) break
+                if (!seenTrackIds.contains(entry.trackId) && matches(entry.title, entry.artist, entry.album)) {
+                    seenTrackIds.add(entry.trackId)
+                    val localArtUri = LocalArtworkStore.getArtworkUri(entry.trackId, context)
+                    val rawArt = localArtUri?.toString()
+                        ?: entry.selectedSourceArtworkUrl
+                        ?: entry.artworkUrl
+                        ?: entry.artworkUri
+                    val resolvedArt = rawArt?.let { ArtworkResolution.highResArtwork(it, targetPx = 800) }
+                    results.add(
+                        MediaItem.Builder()
+                            .setMediaId("${PREFIX_TRACK}${playlist.playlistId}::${entry.trackId}::${entry.position}")
+                            .setMediaMetadata(
+                                MediaMetadata.Builder()
+                                    .setTitle(entry.title)
+                                    .setArtist(entry.artist)
+                                    .setAlbumTitle(entry.album)
+                                    .setIsPlayable(true)
+                                    .setIsBrowsable(false)
+                                    .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
+                                    .setArtworkUri(resolvedArt?.let { Uri.parse(it) })
+                                    .build()
+                            )
+                            .build()
+                    )
+                }
+            }
+        }
+
+        return results
+    }
+
+    private fun buildOnlineSearchMediaItem(candidate: YouTubeCandidate): MediaItem {
+        val rawArt = candidate.artworkUrl?.takeIf { it.isNotBlank() }
+            ?: "https://i.ytimg.com/vi/${candidate.videoId}/hqdefault.jpg"
+        val resolvedArt = ArtworkResolution.highResArtwork(rawArt, targetPx = 800) ?: rawArt
+        return MediaItem.Builder()
+            .setMediaId("$PREFIX_SEARCH${candidate.videoId}")
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(candidate.title)
+                    .setArtist(candidate.channelTitle?.takeIf { it.isNotBlank() } ?: "Unknown Artist")
+                    .setAlbumTitle(candidate.album)
+                    .setIsPlayable(true)
+                    .setIsBrowsable(false)
+                    .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
+                    .setArtworkUri(Uri.parse(resolvedArt))
+                    .build()
+            )
+            .build()
     }
 
     /**
@@ -205,6 +439,34 @@ class AndroidAutoMediaTreeProvider(
                                         .setArtworkUri(highRes?.let { Uri.parse(it) })
                                         .build()
                                 ).build()
+                        }
+                    }
+                    mediaId.startsWith(PREFIX_SEARCH) -> {
+                        val videoId = mediaId.removePrefix(PREFIX_SEARCH)
+                        val cached = searchCandidatesByVideoId[videoId]
+                        if (cached != null) {
+                            buildOnlineSearchMediaItem(cached)
+                        } else {
+                            val trackId = database.trackDao().findDirectYouTubeTrackId(videoId)
+                            val entity = trackId?.let { database.trackDao().getTrackById(it) }
+                            entity?.let { t ->
+                                val art = t.artworkUrl ?: t.artworkUri
+                                    ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+                                MediaItem.Builder()
+                                    .setMediaId(mediaId)
+                                    .setMediaMetadata(
+                                        MediaMetadata.Builder()
+                                            .setTitle(t.title)
+                                            .setArtist(t.artist)
+                                            .setAlbumTitle(t.album)
+                                            .setIsPlayable(true)
+                                            .setIsBrowsable(false)
+                                            .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
+                                            .setArtworkUri(Uri.parse(art))
+                                            .build()
+                                    )
+                                    .build()
+                            }
                         }
                     }
                     mediaId.startsWith(PREFIX_PLAYLIST) -> {
@@ -344,10 +606,11 @@ class AndroidAutoMediaTreeProvider(
     }
 
     /**
-     * Downloads category children: completed offline downloads.
+     * Downloads category children: completed PINNED offline downloads only (excludes SMART_OFFLINE cache).
      */
     private suspend fun getDownloadsChildren(): List<MediaItem> {
         val completed = offlineDownloadDao.getCompletedDownloads()
+            .filter { it.bucket == DownloadBucket.PINNED.name }
         return completed.map { dl -> buildDownloadTrackItem(dl) }
     }
 
@@ -385,6 +648,7 @@ class AndroidAutoMediaTreeProvider(
             mediaId.startsWith(PREFIX_DOWNLOAD) -> {
                 val targetTrackId = mediaId.removePrefix(PREFIX_DOWNLOAD)
                 val completed = offlineDownloadDao.getCompletedDownloads()
+                    .filter { it.bucket == DownloadBucket.PINNED.name }
                 val entries = completed.mapNotNull { dl ->
                     val contentUri = downloadManager.getOfflinePlaybackUri(dl.trackId)
                         ?: downloadManager.getOfflinePlaybackUriForSource(dl.providerSourceId)
@@ -417,6 +681,7 @@ class AndroidAutoMediaTreeProvider(
             // Case 2: Tapped Downloads folder directly
             mediaId == MEDIA_ID_DOWNLOADS -> {
                 val completed = offlineDownloadDao.getCompletedDownloads()
+                    .filter { it.bucket == DownloadBucket.PINNED.name }
                 val entries = completed.mapNotNull { dl ->
                     val contentUri = downloadManager.getOfflinePlaybackUri(dl.trackId)
                         ?: downloadManager.getOfflinePlaybackUriForSource(dl.providerSourceId)
@@ -566,6 +831,48 @@ class AndroidAutoMediaTreeProvider(
                     )
                 }
                 queueEntries to 0
+            }
+
+            // Case 6: Tapped an online search result from Android Auto search
+            mediaId.startsWith(PREFIX_SEARCH) -> {
+                val videoId = mediaId.removePrefix(PREFIX_SEARCH)
+                if (videoId.isBlank()) {
+                    emptyList<QueueEntry>() to 0
+                } else {
+                    val candidate = searchCandidatesByVideoId[videoId]
+                    val dbTrack = if (candidate == null) {
+                        val directId = database.trackDao().findDirectYouTubeTrackId(videoId)
+                            ?: database.trackDao().findCanonicalTrackIdsForYouTubeSource(videoId).firstOrNull()
+                        directId?.let { database.trackDao().getTrackById(it) }
+                    } else null
+
+                    val title = candidate?.title ?: dbTrack?.title ?: "YouTube Track"
+                    val artist = candidate?.channelTitle?.takeIf { it.isNotBlank() } ?: dbTrack?.artist ?: ""
+                    val album = candidate?.album ?: dbTrack?.album
+                    val durationMs = candidate?.durationMs ?: dbTrack?.durationMs ?: 0L
+                    val artworkUrl = candidate?.artworkUrl
+                        ?: dbTrack?.artworkUrl
+                        ?: dbTrack?.artworkUri
+                        ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+
+                    val track = Track(
+                        id = TrackId(provider = ProviderId.YOUTUBE, rawId = videoId),
+                        title = title,
+                        artist = artist,
+                        album = album,
+                        durationMs = durationMs,
+                        artworkUri = artworkUrl,
+                        source = AudioSource.Remote(ProviderId.YOUTUBE, videoId)
+                    )
+                    listOf(
+                        QueueEntry(
+                            queueId = "$PREFIX_SEARCH$videoId",
+                            track = track,
+                            origin = QueueOrigin.USER,
+                            playbackOrigin = PlaybackOrigin.USER_SEARCH_SELECTION
+                        )
+                    ) to 0
+                }
             }
 
             else -> emptyList<QueueEntry>() to 0

@@ -51,6 +51,7 @@ import com.notify.download.db.TrackSourceEntity
 import com.notify.download.engine.OfflineDownloadManager
 import com.notify.download.matcher.InnerTubeWatchNextProvider
 import com.notify.download.matcher.InnerTubeYouTubeMusicSearchProvider
+import com.notify.download.matcher.OnlineCatalogSearchProvider
 import com.notify.download.matcher.TrackMatchEngine
 import com.notify.download.matcher.YouTubeCandidate
 import com.notify.download.matcher.YtDlpYouTubeSearchProvider
@@ -59,6 +60,7 @@ import com.notify.download.stream.AudioStreamResolver
 import com.notify.download.stream.OnlineStreamResolver
 import com.notify.download.stream.ResolvedStreamProviderChain
 import com.notify.download.stream.StreamUrlCache
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -70,7 +72,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * PlaybackQueueCoordinator:
@@ -90,7 +94,8 @@ class PlaybackQueueCoordinator(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
     private val database: NotiFyDatabase = NotiFyDatabase.getInstance(context),
-    private val customStreamResolver: AudioStreamResolver? = null
+    private val customStreamResolver: AudioStreamResolver? = null,
+    private val customOnlineSearchProvider: OnlineCatalogSearchProvider? = null
 ) : PlaybackQueueDelegate {
 
     companion object {
@@ -130,7 +135,18 @@ class PlaybackQueueCoordinator(
     private val fallbackSearchProvider = YtDlpYouTubeSearchProvider(context)
     private val watchNextProvider = InnerTubeWatchNextProvider()
     private val snapshotStore = PlaybackSnapshotStore(context)
-    private val mediaTreeProvider = AndroidAutoMediaTreeProvider(context, database, ioDispatcher)
+    private val mediaTreeProvider = AndroidAutoMediaTreeProvider(
+        context = context,
+        database = database,
+        ioDispatcher = ioDispatcher,
+        onlineSearchProvider = customOnlineSearchProvider ?: innerTubeSearchProvider,
+        networkConnectedProvider = { isNetworkConnected() }
+    )
+
+    // Android Auto search session state
+    private var autoSearchJob: Job? = null
+    private val autoSearchSeq = AtomicLong(0L)
+    private val storedAutoSearchResults = ConcurrentHashMap<String, List<MediaItem>>()
 
     val radioWindowManager by lazy {
         RadioWindowManager(
@@ -310,6 +326,8 @@ class PlaybackQueueCoordinator(
         progressCheckJob = null
         prefetchJob?.cancel()
         prefetchJob = null
+        autoSearchJob?.cancel()
+        autoSearchJob = null
         service = null
         player = null
         session = null
@@ -2692,6 +2710,117 @@ class PlaybackQueueCoordinator(
         params: MediaLibraryService.LibraryParams?
     ): ListenableFuture<LibraryResult<Void>> {
         return Futures.immediateFuture(LibraryResult.ofVoid())
+    }
+
+    private fun autoSearchStorageKey(
+        browser: MediaSession.ControllerInfo,
+        rawQuery: String
+    ): String {
+        val norm = rawQuery.trim().lowercase().replace(Regex("\\s+"), " ")
+        return "${browser.packageName}::$norm"
+    }
+
+    override fun onSearch(
+        session: MediaLibraryService.MediaLibrarySession,
+        browser: MediaSession.ControllerInfo,
+        query: String,
+        params: MediaLibraryService.LibraryParams?
+    ): ListenableFuture<LibraryResult<Void>> {
+        val cleaned = mediaTreeProvider.cleanVoiceAndSpecialQuery(query)
+        val key = autoSearchStorageKey(browser, query)
+
+        // Cancel any in-flight previous search so fast typing never piles up coroutines
+        autoSearchJob?.cancel()
+        val seq = autoSearchSeq.incrementAndGet()
+
+        val wordChars = cleaned.count { it.isLetterOrDigit() }
+        if (wordChars < 2) {
+            storedAutoSearchResults[key] = emptyList()
+            try {
+                Log.w("AutoSearchDebug", "notifySearchResultChanged(count=0) query=\"$query\" reason=short_or_empty browser=${browser.packageName}")
+            } catch (_: Throwable) {}
+            try {
+                session.notifySearchResultChanged(browser, query, 0, params)
+            } catch (e: Throwable) {
+                Log.w(TAG, "notifySearchResultChanged(0) failed: ${e.message}")
+            }
+            return Futures.immediateFuture(LibraryResult.ofVoid())
+        }
+
+        val scope = serviceScope ?: CoroutineScope(ioDispatcher)
+        autoSearchJob = scope.launch(ioDispatcher) {
+            var finalItems: List<MediaItem> = emptyList()
+            var isCancelledByNewSearch = false
+            try {
+                val searched = withTimeoutOrNull(AndroidAutoMediaTreeProvider.TOTAL_SEARCH_TIMEOUT_MS) {
+                    mediaTreeProvider.searchItems(query)
+                }
+                finalItems = if (searched != null) {
+                    searched
+                } else {
+                    Log.w(TAG, "Android Auto search timed out after ${AndroidAutoMediaTreeProvider.TOTAL_SEARCH_TIMEOUT_MS}ms for \"$query\"; returning local fallback only")
+                    // Run quick local-only fallback so spinner always stops even when network hangs
+                    withTimeoutOrNull(1_000L) {
+                        mediaTreeProvider.searchLocalItemsOnly(query)
+                    }.orEmpty()
+                }
+            } catch (ce: CancellationException) {
+                isCancelledByNewSearch = true
+                throw ce
+            } catch (e: Throwable) {
+                Log.e(TAG, "Android Auto search failed for \"$query\": ${e.message}", e)
+                finalItems = emptyList()
+            } finally {
+                // Only publish results and notify if NOT superseded by a newer onSearch call
+                if (!isCancelledByNewSearch && autoSearchSeq.get() == seq) {
+                    if (storedAutoSearchResults.size > 32) {
+                        storedAutoSearchResults.clear()
+                    }
+                    storedAutoSearchResults[key] = finalItems
+                    try {
+                        Log.i("AutoSearchDebug", "notifySearchResultChanged(count=${finalItems.size}) query=\"$query\" browser=${browser.packageName}")
+                    } catch (_: Throwable) {}
+                    try {
+                        withContext(mainDispatcher) {
+                            if (autoSearchSeq.get() == seq) {
+                                session.notifySearchResultChanged(browser, query, finalItems.size, params)
+                            }
+                        }
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "notifySearchResultChanged failed for \"$query\": ${e.message}")
+                    }
+                } else {
+                    try {
+                        Log.d("AutoSearchDebug", "onSearch stale/cancelled ignored query=\"$query\" seq=$seq activeSeq=${autoSearchSeq.get()}")
+                    } catch (_: Throwable) {}
+                }
+            }
+        }
+
+        return Futures.immediateFuture(LibraryResult.ofVoid())
+    }
+
+    override fun onGetSearchResult(
+        session: MediaLibraryService.MediaLibrarySession,
+        browser: MediaSession.ControllerInfo,
+        query: String,
+        page: Int,
+        pageSize: Int,
+        params: MediaLibraryService.LibraryParams?
+    ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+        val key = autoSearchStorageKey(browser, query)
+        val stored = storedAutoSearchResults[key].orEmpty()
+        val sliced = if (stored.isEmpty() || page < 0 || pageSize <= 0) {
+            emptyList()
+        } else {
+            val fromIdx = (page * pageSize)
+            if (fromIdx >= stored.size) emptyList()
+            else stored.subList(fromIdx, (fromIdx + pageSize).coerceAtMost(stored.size))
+        }
+        try {
+            Log.i("AutoSearchDebug", "onGetSearchResult returned ${sliced.size} query=\"$query\" page=$page pageSize=$pageSize totalStored=${stored.size}")
+        } catch (_: Throwable) {}
+        return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.copyOf(sliced), params))
     }
 
     override fun onSetMediaItems(
