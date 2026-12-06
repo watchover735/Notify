@@ -30,6 +30,7 @@ import com.notify.core.model.ProviderId
 import com.notify.core.model.QueueEntry
 import com.notify.core.model.QueueOrigin
 import com.notify.core.model.RepeatMode
+import com.notify.core.model.ResolvedStream
 import com.notify.core.model.ShuffleMode
 import com.notify.core.model.Track
 import com.notify.core.model.TrackId
@@ -88,13 +89,16 @@ class PlaybackQueueCoordinator(
     private val context: Context,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
-    private val database: NotiFyDatabase = NotiFyDatabase.getInstance(context)
+    private val database: NotiFyDatabase = NotiFyDatabase.getInstance(context),
+    private val customStreamResolver: AudioStreamResolver? = null
 ) : PlaybackQueueDelegate {
 
     companion object {
         private const val TAG = "PlaybackQueueCoord"
         const val LOOKAHEAD_COUNT = 1
         const val SMART_SHUFFLE_INTERVAL = 5
+        private const val MAX_ITEM_ERROR_RETRIES = 2
+        private const val END_OF_TRACK_GUARD_MS = 2_000L
 
         @Volatile
         private var instance: PlaybackQueueCoordinator? = null
@@ -121,7 +125,7 @@ class PlaybackQueueCoordinator(
     private val downloadManager = OfflineDownloadManager(context)
     private val downloadPreferences = com.notify.core.downloads.storage.DownloadPreferences(context)
     val surprisePlaybackManager = SurprisePlaybackManager(context, database, downloadManager, downloadPreferences)
-    private val streamResolver: AudioStreamResolver = ResolvedStreamProviderChain(context)
+    private val streamResolver: AudioStreamResolver = customStreamResolver ?: ResolvedStreamProviderChain(context)
     private val innerTubeSearchProvider = InnerTubeYouTubeMusicSearchProvider()
     private val fallbackSearchProvider = YtDlpYouTubeSearchProvider(context)
     private val watchNextProvider = InnerTubeWatchNextProvider()
@@ -196,6 +200,8 @@ class PlaybackQueueCoordinator(
     // Failure tracking for Fix 4 (User-facing timeout & auto-skip after 2 consecutive failures)
     @Volatile private var consecutiveResolveFailures = 0
     @Volatile private var failedTrackKey: String? = null
+    private val itemErrorRetryCounts = ConcurrentHashMap<String, Int>()
+    private val resolvedVideoIdsByTrackId = ConcurrentHashMap<String, String>()
 
     /**
      * Single-flight guard for triggerLookaheadReplenishment.
@@ -327,7 +333,11 @@ class PlaybackQueueCoordinator(
         }
     }
 
+    @androidx.annotation.VisibleForTesting
+    internal var networkConnectedOverrideForTesting: Boolean? = null
+
     fun isNetworkConnected(): Boolean {
+        networkConnectedOverrideForTesting?.let { return it }
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return true
         val activeNetwork = cm.activeNetwork ?: return false
@@ -381,6 +391,7 @@ class PlaybackQueueCoordinator(
             }
             consecutiveResolveFailures = 0
             failedTrackKey = null
+            itemErrorRetryCounts.clear()
             progressCheckJob?.cancel()
             progressCheckJob = null
             ++playbackSessionId
@@ -483,6 +494,7 @@ class PlaybackQueueCoordinator(
             }
             consecutiveResolveFailures = 0
             failedTrackKey = null
+            itemErrorRetryCounts.clear()
             progressCheckJob?.cancel()
             progressCheckJob = null
             ++playbackSessionId
@@ -995,11 +1007,7 @@ class PlaybackQueueCoordinator(
             }
             val completedKey = coordinatorState.value.currentTrack?.let { CanonicalMediaKey.fromTrack(it) } ?: "unknown"
             val nextPreCheckEntry = synchronized(queueDescriptors) { queueDescriptors.getOrNull(currentIndex + 1) }
-            val nextPreCheckKey = nextPreCheckEntry?.let { CanonicalMediaKey.fromTrack(it.track) }
-            val nextPreCheckVideoId = nextPreCheckEntry?.let { extractVideoId(it.track) }
-            val preStreamCacheHit = if (nextPreCheckKey != null) {
-                (StreamUrlCache.get(nextPreCheckKey) ?: (nextPreCheckVideoId?.let { StreamUrlCache.get(it) })) != null
-            } else false
+            val preStreamCacheHit = nextPreCheckEntry?.let { findCachedStreamForTrack(it.track) } != null
             try {
                 Log.i(
                     "RepeatDebug",
@@ -1007,6 +1015,35 @@ class PlaybackQueueCoordinator(
                 )
             } catch (_: Throwable) {}
             Log.i(TAG, "TRACK_ENDED key=$completedKey")
+
+            if (p.repeatMode == Player.REPEAT_MODE_ONE) {
+                Log.i(TAG, "TRACK_ENDED with REPEAT_MODE_ONE -> repeating current track key=$completedKey")
+                dispatchOnPlayerLooper { activePlayer ->
+                    activePlayer.seekTo(0L)
+                    activePlayer.play()
+                }
+                return
+            }
+
+            if (p.repeatMode == Player.REPEAT_MODE_ALL &&
+                !p.hasNextMediaItem() &&
+                currentIndex + 1 >= queueDescriptors.size &&
+                queueDescriptors.isNotEmpty()
+            ) {
+                if (queueDescriptors.size == 1) {
+                    dispatchOnPlayerLooper { activePlayer ->
+                        activePlayer.seekTo(0L)
+                        activePlayer.play()
+                    }
+                    return
+                } else if (p.mediaItemCount > 1) {
+                    dispatchOnPlayerLooper { activePlayer ->
+                        activePlayer.seekTo(0, 0L)
+                        activePlayer.play()
+                    }
+                    return
+                }
+            }
 
             // If we reached the end of the shuffled list, reshuffle so playback continues without repeats until all played
             if (activeShuffleMode != ShuffleMode.OFF && originalPlaylistEntries.size > 1 && currentIndex + 1 >= queueDescriptors.size) {
@@ -1058,12 +1095,9 @@ class PlaybackQueueCoordinator(
                 }
 
                 val nextCanonicalKey = nextEntry?.let { CanonicalMediaKey.fromTrack(it.track) }
-                val nextVideoId = nextEntry?.let { extractVideoId(it.track) }
-                val cachedStream = if (nextCanonicalKey != null) {
-                    StreamUrlCache.get(nextCanonicalKey) ?: (nextVideoId?.let { StreamUrlCache.get(it) })
-                } else null
+                val cachedStream = nextEntry?.let { findCachedStreamForTrack(it.track) }
 
-                if (cachedStream != null && nextEntry != null) {
+                if (cachedStream != null && nextEntry != null && nextCanonicalKey != completedKey) {
                     Log.i(TAG, "TRACK_ENDED CACHE_HIT key=$nextCanonicalKey -> immediate zero-gap transition")
                     val mediaItem = ResolvedPlaybackItemFactory.createMediaItem(
                         track = nextEntry.track,
@@ -1073,13 +1107,11 @@ class PlaybackQueueCoordinator(
                         sessionId = sessionId,
                         sourceContext = if (nextEntry.origin == QueueOrigin.RADIO) "RADIO" else "PLAYLIST",
                         playbackOrigin = nextEntry.playbackOrigin,
-                        formatId = cachedStream.formatId
+                        formatId = cachedStream.formatId,
+                        fallbackUrls = cachedStream.fallbackUrls
                     )
                     _coordinatorState.update { it.copy(isPreparingNext = false, message = null) }
 
-                    // Fix 3: Guard against duplicate append — RadioWindowManager.resolveAndAppendImmediateNext
-                    // may have already appended this track. isKeyQueued is suspend, so we launch a coroutine
-                    // (matching the pattern used for validateAndRemoveDuplicateBeforePlay above).
                     val isRadioEntry = nextEntry.origin == QueueOrigin.RADIO
                     val scopeForCacheHit = serviceScope ?: CoroutineScope(Dispatchers.Main)
                     scopeForCacheHit.launch(mainDispatcher) {
@@ -1088,53 +1120,67 @@ class PlaybackQueueCoordinator(
                         val alreadyQueuedByRadio = isRadioEntry && nextCanonicalKey != null &&
                             radioWindowManager.isKeyQueued(nextCanonicalKey)
 
-                        if (alreadyQueuedByRadio) {
-                            Log.w(TAG, "RADIO_APPEND_SKIPPED_DUPLICATE key=$nextCanonicalKey reason=cache_hit_path_already_queued")
-                            // Item is already in timeline; just seek to it and play
-                            dispatchOnPlayerLooper { activePlayer ->
-                                val hadNext = activePlayer.hasNextMediaItem()
-                                val countBeforeSeek = activePlayer.mediaItemCount
-                                val curIdxBeforeSeek = activePlayer.currentMediaItemIndex
-                                if (hadNext) {
-                                    activePlayer.seekToNextMediaItem()
-                                } else if (countBeforeSeek > 0) {
-                                    activePlayer.seekTo(countBeforeSeek - 1, 0L)
+                        dispatchOnPlayerLooper { activePlayer ->
+                            val curIdx = activePlayer.currentMediaItemIndex
+                            val existingNextIdx = if (nextCanonicalKey != null && curIdx + 1 < activePlayer.mediaItemCount) {
+                                ((curIdx + 1) until activePlayer.mediaItemCount).firstOrNull { idx ->
+                                    MediaItemMapper.getCanonicalMediaKey(activePlayer.getMediaItemAt(idx)) == nextCanonicalKey
                                 }
-                                try {
-                                    Log.w(
-                                        "RepeatDebug",
-                                        "CACHE_HIT alreadyQueuedByRadio=true hadNext=$hadNext count=$countBeforeSeek curIdx=$curIdxBeforeSeek targetIdx=${if (hadNext) curIdxBeforeSeek + 1 else countBeforeSeek - 1} -> play()"
-                                    )
-                                } catch (_: Throwable) {}
-                                activePlayer.play()
-                            }
-                        } else {
-                            dispatchOnPlayerLooper { activePlayer ->
-                                // Defense-in-depth: also scan timeline for duplicate before inserting
-                                val alreadyInTimeline = (0 until activePlayer.mediaItemCount).any {
-                                    MediaItemMapper.getCanonicalMediaKey(activePlayer.getMediaItemAt(it)) == nextCanonicalKey
-                                }
-                                if (alreadyInTimeline) {
-                                    Log.w(TAG, "RADIO_APPEND_SKIPPED_DUPLICATE key=$nextCanonicalKey reason=cache_hit_path_in_timeline")
-                                    val hadNext = activePlayer.hasNextMediaItem()
-                                    val countBeforeSeek = activePlayer.mediaItemCount
-                                    if (hadNext) activePlayer.seekToNextMediaItem()
-                                    else if (countBeforeSeek > 0) activePlayer.seekTo(countBeforeSeek - 1, 0L)
+                            } else null
+
+                            when {
+                                existingNextIdx != null -> {
+                                    if (alreadyQueuedByRadio) {
+                                        Log.w(TAG, "RADIO_APPEND_SKIPPED_DUPLICATE key=$nextCanonicalKey reason=cache_hit_path_already_queued")
+                                    } else {
+                                        Log.w(TAG, "RADIO_APPEND_SKIPPED_DUPLICATE key=$nextCanonicalKey reason=cache_hit_path_in_timeline")
+                                    }
+                                    activePlayer.seekTo(existingNextIdx, 0L)
+                                    nextContiguousAppendIndex = maxOf(nextContiguousAppendIndex, currentIndex + 2)
                                     try {
                                         Log.w(
                                             "RepeatDebug",
-                                            "CACHE_HIT alreadyInTimeline=true hadNext=$hadNext count=$countBeforeSeek curIdx=${activePlayer.currentMediaItemIndex} -> play()"
+                                            "CACHE_HIT existingNextIdx=$existingNextIdx count=${activePlayer.mediaItemCount} curIdx=$curIdx -> play()"
                                         )
                                     } catch (_: Throwable) {}
-                                } else {
+                                    activePlayer.play()
+                                }
+                                activePlayer.hasNextMediaItem() -> {
+                                    nextContiguousAppendIndex = maxOf(nextContiguousAppendIndex, currentIndex + 2)
+                                    activePlayer.seekToNextMediaItem()
+                                    try {
+                                        Log.w(
+                                            "RepeatDebug",
+                                            "CACHE_HIT hasNext=true count=${activePlayer.mediaItemCount} curIdx=$curIdx -> seekToNextMediaItem + play()"
+                                        )
+                                    } catch (_: Throwable) {}
+                                    activePlayer.play()
+                                }
+                                else -> {
+                                    // Cached next item is not in the player's timeline yet: append it first,
+                                    // verify a next item now exists, then seekToNextMediaItem and play.
                                     activePlayer.addMediaItem(mediaItem)
                                     if (activePlayer.hasNextMediaItem()) {
+                                        nextContiguousAppendIndex = maxOf(nextContiguousAppendIndex, currentIndex + 2)
                                         activePlayer.seekToNextMediaItem()
-                                    } else if (activePlayer.mediaItemCount > 0) {
-                                        activePlayer.seekTo(activePlayer.mediaItemCount - 1, 0L)
+                                        try {
+                                            Log.w(
+                                                "RepeatDebug",
+                                                "CACHE_HIT appended_then_seek nextIdx=${activePlayer.currentMediaItemIndex} count=${activePlayer.mediaItemCount} alreadyQueuedByRadio=$alreadyQueuedByRadio -> play()"
+                                            )
+                                        } catch (_: Throwable) {}
+                                        activePlayer.play()
+                                    } else {
+                                        try {
+                                            Log.w(
+                                                "RepeatDebug",
+                                                "CACHE_HIT append_no_next count=${activePlayer.mediaItemCount} curIdx=$curIdx -> falling back without play()"
+                                            )
+                                        } catch (_: Throwable) {}
+                                        _coordinatorState.update { it.copy(isPreparingNext = true, message = "Preparing next song…") }
+                                        handleNextAction()
                                     }
                                 }
-                                activePlayer.play()
                             }
                         }
                     }
@@ -1204,53 +1250,134 @@ class PlaybackQueueCoordinator(
         return false
     }
 
+    private fun extractFailingUri(error: PlaybackException): String? {
+        var cause: Throwable? = error
+        while (cause != null) {
+            if (cause is androidx.media3.datasource.HttpDataSource.HttpDataSourceException) {
+                return cause.dataSpec.uri.toString()
+            }
+            cause = cause.cause
+        }
+        return null
+    }
+
     override fun onPlayerError(error: PlaybackException) {
         Log.e(TAG, "onPlayerError from ExoPlayer: ${error.message}", error)
         if (isResumptionInProgress) {
             isResumptionInProgress = false
             _coordinatorState.update { it.copy(restoredPositionMs = 0L) }
         }
+        val p = player
         val is403 = isHttp403(error)
         val isSourceError = isHttpSourceError(error)
+        val failingUri = extractFailingUri(error)
         val currentEntry = queueDescriptors.getOrNull(currentIndex)
+        val playerCurIdx = p?.currentMediaItemIndex ?: -1
+        val playerCurItem = try { p?.currentMediaItem } catch (_: Throwable) { null }
+        val playerCurUri = playerCurItem?.localConfiguration?.uri?.toString()
+        val playerCurKey = MediaItemMapper.getCanonicalMediaKey(playerCurItem)
+        val currentEntryKey = currentEntry?.let { CanonicalMediaKey.fromTrack(it.track) }
+        val posMs = p?.currentPosition?.coerceAtLeast(0L) ?: 0L
+        val durMs = p?.duration?.takeIf { it > 0L && it != C.TIME_UNSET }
+            ?: currentEntry?.track?.durationMs?.takeIf { it > 0L }
+            ?: 0L
+        val isEndedOrNearEnd = p?.playbackState == Player.STATE_ENDED ||
+            (durMs > 0L && posMs >= (durMs - END_OF_TRACK_GUARD_MS).coerceAtLeast(0L))
+
+        val failingTimelineIdx = if (p != null && failingUri != null) {
+            val matchesCurrent = playerCurUri == failingUri ||
+                MediaItemMapper.getFallbackUrls(playerCurItem).contains(failingUri)
+            if (matchesCurrent) {
+                playerCurIdx
+            } else {
+                (0 until p.mediaItemCount).firstOrNull { idx ->
+                    val item = p.getMediaItemAt(idx)
+                    item.localConfiguration?.uri?.toString() == failingUri ||
+                        MediaItemMapper.getFallbackUrls(item).contains(failingUri)
+                } ?: -1
+            }
+        } else -1
+
         try {
             Log.e(
                 "RepeatDebug",
-                "Coord.onPlayerError code=${error.errorCode}(${error.errorCodeName}) is403=$is403 isSourceError=$isSourceError currentIndex=$currentIndex playerIdx=${player?.currentMediaItemIndex} currentTrack=\"${currentEntry?.track?.title}\" playerMediaId=${player?.currentMediaItem?.mediaId} posMs=${player?.currentPosition}"
+                "Coord.onPlayerError code=${error.errorCode}(${error.errorCodeName}) is403=$is403 isSourceError=$isSourceError failingIdx=$failingTimelineIdx playerIdx=$playerCurIdx currentIndex=$currentIndex nearEnd=$isEndedOrNearEnd currentTrack=\"${currentEntry?.track?.title}\" playerMediaId=${playerCurItem?.mediaId} posMs=$posMs durMs=$durMs"
             )
         } catch (_: Throwable) {}
-        val videoId = currentEntry?.track?.let { t ->
-            if (t.id.provider == ProviderId.YOUTUBE) t.id.rawId
-            else (t.source as? AudioSource.Remote)?.sourceId
+
+        // If the error came from a pre-buffered / non-current timeline item (e.g., next song),
+        // NEVER re-prepare the current song; drop the failing item and move on or re-replenish.
+        if (p != null && failingTimelineIdx >= 0 && failingTimelineIdx != playerCurIdx) {
+            val failingItem = try { p.getMediaItemAt(failingTimelineIdx) } catch (_: Throwable) { null }
+            invalidateStreamCacheForMediaItem(failingItem)
+            val playerStoppedOrEnded = p.playbackState == Player.STATE_IDLE ||
+                p.playbackState == Player.STATE_ENDED ||
+                isEndedOrNearEnd
+            dispatchOnPlayerLooper { activePlayer ->
+                if (failingTimelineIdx in 0 until activePlayer.mediaItemCount &&
+                    failingTimelineIdx != activePlayer.currentMediaItemIndex
+                ) {
+                    activePlayer.removeMediaItem(failingTimelineIdx)
+                }
+            }
+            if (playerStoppedOrEnded) {
+                handleNextAction()
+            } else {
+                triggerLookaheadReplenishment(playbackSessionId)
+            }
+            return
+        }
+
+        // If the current track is already within the last ~2s or ended, do not restart it.
+        if (isEndedOrNearEnd) {
+            Log.w(TAG, "onPlayerError near end of track / ended (posMs=$posMs, durMs=$durMs) -> advancing without re-preparing current item")
+            handleNextAction()
+            return
+        }
+
+        // If player has moved to a different item than coordinator.currentIndex, resolve that active entry
+        // or skip cleanly instead of re-preparing the stale song.
+        val activeEntry = if (playerCurKey == null || currentEntryKey == null || playerCurKey == currentEntryKey) {
+            currentEntry
+        } else {
+            queueDescriptors.firstOrNull { CanonicalMediaKey.fromTrack(it.track) == playerCurKey }
+        }
+        if (activeEntry == null) {
+            handleNextAction()
+            return
+        }
+
+        val videoId = extractVideoId(activeEntry.track)
+
+        // Enforce max 2 retries per item in the active session to avoid retry loops
+        val retryKey = "$playbackSessionId:${activeEntry.queueId}"
+        val retryAttempt = itemErrorRetryCounts.merge(retryKey, 1) { old, one -> old + one } ?: 1
+        if (retryAttempt > MAX_ITEM_ERROR_RETRIES) {
+            Log.w(TAG, "Max error retries ($MAX_ITEM_ERROR_RETRIES) reached for ${activeEntry.track.title}; skipping to next.")
+            handleNextAction()
+            return
         }
 
         // ── JioSaavn Quality Fallback ───────────────────────────────────────────
-        // If ExoPlayer fails with an HTTP source error (e.g., 404 because _320.mp4 CDN variant
-        // doesn't exist), transparently retry with the next lower-quality URL from fallbackUrls.
-        // This is the playback-time complement of the optimistic _320.mp4 strategy in JioSaavnStreamResolver.
-        // Zero resolve latency cost — fires only for songs that actually lack 320kbps on CDN (rare).
-        if (isSourceError && currentEntry != null) {
-            val p = player
-            val currentItem = try { p?.currentMediaItem } catch (_: Throwable) { null }
-            val remainingFallbacks = MediaItemMapper.getFallbackUrls(currentItem)
+        if (isSourceError) {
+            val remainingFallbacks = MediaItemMapper.getFallbackUrls(playerCurItem)
 
             if (remainingFallbacks.isNotEmpty()) {
                 val nextUrl = remainingFallbacks.first()
                 val stillRemaining = remainingFallbacks.drop(1)
-                val currentPos = p?.currentPosition ?: 0L
+                val currentPos = posMs
                 val currentSession = playbackSessionId
 
                 Log.w(TAG, "JIOSAAVN_QUALITY_FALLBACK attempting nextUrl=${nextUrl.takeLast(20)} remainingFallbacks=${stillRemaining.size}")
 
                 val fallbackItem = ResolvedPlaybackItemFactory.createMediaItem(
-                    track = currentEntry.track,
+                    track = activeEntry.track,
                     streamUrl = nextUrl,
-                    queueEntryId = currentEntry.queueId,
-                    canonicalMediaKey = CanonicalMediaKey.fromTrack(currentEntry.track),
+                    queueEntryId = activeEntry.queueId,
+                    canonicalMediaKey = CanonicalMediaKey.fromTrack(activeEntry.track),
                     sessionId = currentSession,
                     sourceContext = "JIOSAAVN_QUALITY_FALLBACK",
-                    playbackOrigin = currentEntry.playbackOrigin,
-                    // Detect quality from URL suffix for accurate metadata
+                    playbackOrigin = activeEntry.playbackOrigin,
                     formatId = when {
                         nextUrl.contains("_160.mp4") -> "jiosaavn_aac_160"
                         nextUrl.contains("_96.mp4")  -> "jiosaavn_aac_96"
@@ -1259,7 +1386,8 @@ class PlaybackQueueCoordinator(
                     fallbackUrls = stillRemaining
                 )
                 dispatchOnPlayerLooper { activePlayer ->
-                    try { Log.w("RepeatDebug", "onPlayerError -> JIOSAAVN_QUALITY_FALLBACK setMediaItem(${currentEntry.track.title}, pos=$currentPos)") } catch (_: Throwable) {}
+                    if (currentSession != playbackSessionId) return@dispatchOnPlayerLooper
+                    try { Log.w("RepeatDebug", "onPlayerError -> JIOSAAVN_QUALITY_FALLBACK setMediaItem(${activeEntry.track.title}, pos=$currentPos)") } catch (_: Throwable) {}
                     activePlayer.setMediaItem(fallbackItem, currentPos)
                     activePlayer.prepare()
                     activePlayer.play()
@@ -1269,36 +1397,37 @@ class PlaybackQueueCoordinator(
         }
 
         if (is403 && videoId != null && StreamUrlCache.canRetry403(videoId)) {
-            Log.w(TAG, "HTTP 403 encountered for videoId=$videoId. Attempting single retry with fresh stream URL.")
+            Log.w(TAG, "HTTP 403 encountered for videoId=$videoId. Attempting retry #$retryAttempt with fresh stream URL.")
 
-            val p = player
-            val currentPos = p?.currentPosition ?: 0L
+            val currentPos = posMs
             val currentSession = playbackSessionId
             val scope = serviceScope ?: CoroutineScope(Dispatchers.Main)
             scope.launch(ioDispatcher) {
                 val freshResult = streamResolver.resolveStream(
                     canonicalYoutubeUrl = "https://www.youtube.com/watch?v=$videoId",
-                    title = currentEntry.track.title,
-                    artist = currentEntry.track.artist,
+                    title = activeEntry.track.title,
+                    artist = activeEntry.track.artist,
                     isPrefetch = false,
-                    expectedDurationMs = currentEntry.track.durationMs
+                    expectedDurationMs = activeEntry.track.durationMs
                 )
                 if (currentSession != playbackSessionId) return@launch
                 if (freshResult.isSuccess) {
                     val freshStream = freshResult.getOrThrow()
                     val freshItem = ResolvedPlaybackItemFactory.createMediaItem(
-                        track = currentEntry.track,
+                        track = activeEntry.track,
                         streamUrl = freshStream.streamUrl,
-                        queueEntryId = currentEntry.queueId,
-                        canonicalMediaKey = CanonicalMediaKey.fromTrack(currentEntry.track),
+                        queueEntryId = activeEntry.queueId,
+                        canonicalMediaKey = CanonicalMediaKey.fromTrack(activeEntry.track),
                         sessionId = currentSession,
                         sourceContext = "RETRY_403",
-                        playbackOrigin = currentEntry.playbackOrigin,
-                        formatId = freshStream.formatId
+                        playbackOrigin = activeEntry.playbackOrigin,
+                        formatId = freshStream.formatId,
+                        fallbackUrls = freshStream.fallbackUrls
                     )
                     withContext(mainDispatcher) {
                         dispatchOnPlayerLooper { activePlayer ->
-                            try { Log.w("RepeatDebug", "onPlayerError -> RETRY_403 setMediaItem(${currentEntry.track.title}, pos=$currentPos)") } catch (_: Throwable) {}
+                            if (currentSession != playbackSessionId) return@dispatchOnPlayerLooper
+                            try { Log.w("RepeatDebug", "onPlayerError -> RETRY_403 setMediaItem(${activeEntry.track.title}, pos=$currentPos)") } catch (_: Throwable) {}
                             activePlayer.setMediaItem(freshItem, currentPos)
                             activePlayer.prepare()
                             activePlayer.play()
@@ -1398,52 +1527,10 @@ class PlaybackQueueCoordinator(
                 if (item != null) {
                     consecutiveResolveFailures = 0
                     failedTrackKey = null
-                    withContext(Dispatchers.Main) {
-                        _coordinatorState.update {
-                            it.copy(isPreparingNext = false, message = null)
-                        }
-                        // Fix 3: Guard against double-append for radio entries.
-                        // RadioWindowManager.resolveAndAppendImmediateNext may have already
-                        // appended this track; queuedKeys is the single source of truth.
-                        val itemKey = MediaItemMapper.getCanonicalMediaKey(item)
-                        val isRadioItem = entry.origin == QueueOrigin.RADIO
-                        val alreadyQueuedByRadio = isRadioItem && itemKey != null &&
-                            radioWindowManager.isKeyQueued(itemKey)
-
-                        if (alreadyQueuedByRadio) {
-                            Log.w(TAG, "RADIO_APPEND_SKIPPED_DUPLICATE key=$itemKey reason=handleNextAction_already_queued")
-                            dispatchOnPlayerLooper { activePlayer ->
-                                if (activePlayer.hasNextMediaItem()) {
-                                    activePlayer.seekToNextMediaItem()
-                                    activePlayer.play()
-                                }
-                            }
-                        } else {
-                            dispatchOnPlayerLooper { activePlayer ->
-                                // Defense-in-depth: also scan timeline for duplicate before inserting
-                                val existingIndex = if (itemKey != null) {
-                                    (0 until activePlayer.mediaItemCount).firstOrNull {
-                                        MediaItemMapper.getCanonicalMediaKey(activePlayer.getMediaItemAt(it)) == itemKey
-                                    }
-                                } else null
-
-                                if (existingIndex != null) {
-                                    Log.w(TAG, "RADIO_APPEND_SKIPPED_DUPLICATE key=$itemKey reason=handleNextAction_in_timeline")
-                                    if (existingIndex != activePlayer.currentMediaItemIndex) {
-                                        activePlayer.seekTo(existingIndex, 0L)
-                                    } else if (activePlayer.hasNextMediaItem()) {
-                                        activePlayer.seekToNextMediaItem()
-                                    }
-                                } else {
-                                    activePlayer.addMediaItem(item)
-                                    activePlayer.seekTo(activePlayer.mediaItemCount - 1, 0L)
-                                }
-                                activePlayer.play()
-                            }
-                        }
+                    val queued = appendOrSeekResolvedNextItem(entry, item, nextDescriptorIndex, sessionId, "handleNextAction")
+                    if (queued) {
+                        triggerLookaheadReplenishment(sessionId)
                     }
-                    nextContiguousAppendIndex = nextDescriptorIndex + 1
-                    triggerLookaheadReplenishment(sessionId)
                 } else {
                     // FIX 4: User-facing retry and auto-skip after 2 consecutive failures
                     val entryKey = CanonicalMediaKey.fromTrack(entry.track)
@@ -1463,49 +1550,10 @@ class PlaybackQueueCoordinator(
                         if (retryItem != null) {
                             consecutiveResolveFailures = 0
                             failedTrackKey = null
-                            withContext(Dispatchers.Main) {
-                                _coordinatorState.update {
-                                    it.copy(isPreparingNext = false, message = null)
-                                }
-                                // Fix 3: Guard against double-append for radio entries (retry path).
-                                val retryKey = MediaItemMapper.getCanonicalMediaKey(retryItem)
-                                val isRadioEntry2 = entry.origin == QueueOrigin.RADIO
-                                val alreadyQueuedRetry = isRadioEntry2 && retryKey != null &&
-                                    radioWindowManager.isKeyQueued(retryKey)
-
-                                if (alreadyQueuedRetry) {
-                                    Log.w(TAG, "RADIO_APPEND_SKIPPED_DUPLICATE key=$retryKey reason=retry_already_queued")
-                                    dispatchOnPlayerLooper { activePlayer ->
-                                        if (activePlayer.hasNextMediaItem()) {
-                                            activePlayer.seekToNextMediaItem()
-                                            activePlayer.play()
-                                        }
-                                    }
-                                } else {
-                                    dispatchOnPlayerLooper { activePlayer ->
-                                        val existingIndex = if (retryKey != null) {
-                                            (0 until activePlayer.mediaItemCount).firstOrNull {
-                                                MediaItemMapper.getCanonicalMediaKey(activePlayer.getMediaItemAt(it)) == retryKey
-                                            }
-                                        } else null
-
-                                        if (existingIndex != null) {
-                                            Log.w(TAG, "RADIO_APPEND_SKIPPED_DUPLICATE key=$retryKey reason=retry_in_timeline")
-                                            if (existingIndex != activePlayer.currentMediaItemIndex) {
-                                                activePlayer.seekTo(existingIndex, 0L)
-                                            } else if (activePlayer.hasNextMediaItem()) {
-                                                activePlayer.seekToNextMediaItem()
-                                            }
-                                        } else {
-                                            activePlayer.addMediaItem(retryItem)
-                                            activePlayer.seekTo(activePlayer.mediaItemCount - 1, 0L)
-                                        }
-                                        activePlayer.play()
-                                    }
-                                }
+                            val queuedRetry = appendOrSeekResolvedNextItem(entry, retryItem, nextDescriptorIndex, sessionId, "retry")
+                            if (queuedRetry) {
+                                triggerLookaheadReplenishment(sessionId)
                             }
-                            nextContiguousAppendIndex = nextDescriptorIndex + 1
-                            triggerLookaheadReplenishment(sessionId)
                             return@launch
                         }
                     }
@@ -1528,6 +1576,76 @@ class PlaybackQueueCoordinator(
             }
         }
         return true
+    }
+
+    private suspend fun appendOrSeekResolvedNextItem(
+        entry: QueueEntry,
+        item: MediaItem,
+        nextDescriptorIndex: Int,
+        sessionId: Long,
+        sourceTag: String
+    ): Boolean {
+        val itemKey = MediaItemMapper.getCanonicalMediaKey(item)
+        val isRadioItem = entry.origin == QueueOrigin.RADIO
+        val alreadyQueuedByRadio = isRadioItem && itemKey != null &&
+            radioWindowManager.isKeyQueued(itemKey)
+        var didQueueOrAdvance = false
+
+        withContext(mainDispatcher) {
+            if (sessionId != playbackSessionId) return@withContext
+            _coordinatorState.update {
+                it.copy(isPreparingNext = false, message = null)
+            }
+            dispatchOnPlayerLooper { activePlayer ->
+                val curIdx = activePlayer.currentMediaItemIndex
+                val existingNextIdx = if (itemKey != null && curIdx + 1 < activePlayer.mediaItemCount) {
+                    ((curIdx + 1) until activePlayer.mediaItemCount).firstOrNull {
+                        MediaItemMapper.getCanonicalMediaKey(activePlayer.getMediaItemAt(it)) == itemKey
+                    }
+                } else null
+
+                val alreadyAtCurrentOrBefore = itemKey != null && activePlayer.mediaItemCount > 0 &&
+                    (0..curIdx.coerceAtMost(activePlayer.mediaItemCount - 1)).any {
+                        MediaItemMapper.getCanonicalMediaKey(activePlayer.getMediaItemAt(it)) == itemKey
+                    }
+
+                when {
+                    existingNextIdx != null -> {
+                        if (alreadyQueuedByRadio) {
+                            Log.w(TAG, "RADIO_APPEND_SKIPPED_DUPLICATE key=$itemKey reason=${sourceTag}_already_queued")
+                        } else {
+                            Log.w(TAG, "RADIO_APPEND_SKIPPED_DUPLICATE key=$itemKey reason=${sourceTag}_in_timeline")
+                        }
+                        activePlayer.seekTo(existingNextIdx, 0L)
+                        nextContiguousAppendIndex = maxOf(nextContiguousAppendIndex, nextDescriptorIndex + 1)
+                        didQueueOrAdvance = true
+                        activePlayer.play()
+                    }
+                    activePlayer.hasNextMediaItem() -> {
+                        nextContiguousAppendIndex = maxOf(nextContiguousAppendIndex, nextDescriptorIndex + 1)
+                        didQueueOrAdvance = true
+                        activePlayer.seekToNextMediaItem()
+                        activePlayer.play()
+                    }
+                    alreadyAtCurrentOrBefore -> {
+                        // Nothing new queued and no next item exists — do NOT call play() on ended current item
+                        Log.w(TAG, "RADIO_APPEND_SKIPPED_DUPLICATE key=$itemKey reason=${sourceTag}_already_current_no_play")
+                    }
+                    else -> {
+                        activePlayer.addMediaItem(item)
+                        if (activePlayer.hasNextMediaItem()) {
+                            nextContiguousAppendIndex = maxOf(nextContiguousAppendIndex, nextDescriptorIndex + 1)
+                            didQueueOrAdvance = true
+                            activePlayer.seekToNextMediaItem()
+                            activePlayer.play()
+                        } else {
+                            Log.w(TAG, "appendOrSeekResolvedNextItem($sourceTag): addMediaItem did not produce a next item -> not calling play()")
+                        }
+                    }
+                }
+            }
+        }
+        return didQueueOrAdvance
     }
 
     override fun handlePreviousAction(): Boolean {
@@ -1945,12 +2063,19 @@ class PlaybackQueueCoordinator(
                 if (streamResult.isSuccess) {
                     val stream = streamResult.getOrThrow()
                     val resolvedTrack = track.copy(artworkUri = artworkUrl)
+                    if (!resolvedVideoId.isNullOrBlank()) {
+                        resolvedVideoIdsByTrackId[track.id.rawId] = resolvedVideoId
+                    }
                     val canonicalKey = if (!resolvedVideoId.isNullOrBlank()) {
                         CanonicalMediaKey.fromResolved("youtube", resolvedVideoId)
                     } else {
                         CanonicalMediaKey.fromTrack(resolvedTrack)
                     }
                     StreamUrlCache.put(canonicalKey, stream)
+                    val trackKey = CanonicalMediaKey.fromTrack(resolvedTrack)
+                    if (trackKey != canonicalKey) {
+                        StreamUrlCache.put(trackKey, stream)
+                    }
                     Log.d(TAG, "Priority 4/5 hit: Online stream resolved for ${track.title} (key=$canonicalKey)")
                     return ResolvedPlaybackItemFactory.createMediaItem(
                         track = resolvedTrack,
@@ -2499,8 +2624,30 @@ class PlaybackQueueCoordinator(
         return when {
             source is AudioSource.Remote && source.provider == ProviderId.YOUTUBE -> source.sourceId
             track.id.provider == ProviderId.YOUTUBE -> track.id.rawId
-            else -> null
+            else -> resolvedVideoIdsByTrackId[track.id.rawId]
         }
+    }
+
+    private fun findCachedStreamForTrack(track: Track): ResolvedStream? {
+        val trackKey = CanonicalMediaKey.fromTrack(track)
+        StreamUrlCache.get(trackKey)?.let { return it }
+        val vid = extractVideoId(track) ?: return null
+        val ytCanonical = CanonicalMediaKey.fromResolved("youtube", vid)
+        return StreamUrlCache.get(ytCanonical) ?: StreamUrlCache.get(vid)
+    }
+
+    private fun invalidateStreamCacheForTrack(track: Track) {
+        StreamUrlCache.invalidate(CanonicalMediaKey.fromTrack(track))
+        extractVideoId(track)?.let { vid ->
+            StreamUrlCache.invalidate(CanonicalMediaKey.fromResolved("youtube", vid))
+            StreamUrlCache.invalidate(vid)
+        }
+    }
+
+    private fun invalidateStreamCacheForMediaItem(mediaItem: MediaItem?) {
+        if (mediaItem == null) return
+        MediaItemMapper.getCanonicalMediaKey(mediaItem)?.let { StreamUrlCache.invalidate(it) }
+        MediaItemMapper.fromMediaItem(mediaItem)?.let { invalidateStreamCacheForTrack(it) }
     }
 
     fun getQueueDescriptors(): List<QueueEntry> = queueDescriptors.toList()
