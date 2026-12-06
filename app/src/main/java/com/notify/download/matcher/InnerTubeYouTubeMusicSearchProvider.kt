@@ -1,6 +1,7 @@
 package com.notify.download.matcher
 
 import android.util.Log
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -30,6 +31,64 @@ class InnerTubeYouTubeMusicSearchProvider(
 
         // Filter param for "Songs" on YouTube Music
         private const val SONGS_FILTER_PARAM = "EgWKAQIIAWoECAEQDQ=="
+        internal const val BROAD_RETRY_THRESHOLD = 8
+
+        private val TITLE_MATCH_STOP_WORDS = setOf(
+            "by", "ft", "feat", "the", "a", "an", "of", "and", "song", "audio", "video"
+        )
+
+        internal fun resolveClientLocale(locale: Locale = Locale.getDefault()): Pair<String, String> {
+            val rawCountry = try { locale.country.trim().uppercase() } catch (_: Throwable) { "" }
+            val rawLanguage = try { locale.language.trim().lowercase() } catch (_: Throwable) { "" }
+            val gl = rawCountry.takeIf { it.length == 2 && it.all { ch -> ch in 'A'..'Z' } } ?: "IN"
+            val hl = rawLanguage.takeIf { it.length in 2..3 && it.all { ch -> ch in 'a'..'z' } } ?: "en"
+            return hl to gl
+        }
+
+        internal fun extractMainQueryTokens(query: String): List<String> {
+            val allTokens = query.lowercase()
+                .split(Regex("[^\\p{L}\\p{N}]+"))
+                .filter { it.isNotBlank() }
+            val filtered = allTokens.filter { it.length >= 2 && it !in TITLE_MATCH_STOP_WORDS }
+            return filtered.ifEmpty { allTokens }
+        }
+
+        internal fun hasMainTitleMatch(query: String, candidates: List<YouTubeCandidate>): Boolean {
+            if (candidates.isEmpty()) return false
+            val tokens = extractMainQueryTokens(query)
+            if (tokens.isEmpty()) return true
+            return candidates.any { cand ->
+                val titleLower = cand.title.lowercase()
+                tokens.any { token -> titleLower.contains(token) }
+            }
+        }
+
+        internal fun shouldRunBroadRetry(query: String, attempt1Candidates: List<YouTubeCandidate>): Boolean {
+            return attempt1Candidates.size < BROAD_RETRY_THRESHOLD || !hasMainTitleMatch(query, attempt1Candidates)
+        }
+
+        internal fun mergeAndDedupeCandidates(
+            primary: List<YouTubeCandidate>,
+            secondary: List<YouTubeCandidate>,
+            limit: Int
+        ): List<YouTubeCandidate> {
+            if (limit <= 0) return emptyList()
+            val merged = mutableListOf<YouTubeCandidate>()
+            val seenVideoIds = HashSet<String>(primary.size + secondary.size)
+            for (cand in primary) {
+                if (merged.size >= limit) break
+                if (cand.videoId.isNotBlank() && seenVideoIds.add(cand.videoId)) {
+                    merged.add(cand)
+                }
+            }
+            for (cand in secondary) {
+                if (merged.size >= limit) break
+                if (cand.videoId.isNotBlank() && seenVideoIds.add(cand.videoId)) {
+                    merged.add(cand)
+                }
+            }
+            return merged
+        }
 
         private fun logD(msg: String) {
             try {
@@ -64,22 +123,16 @@ class InnerTubeYouTubeMusicSearchProvider(
 
         val targetLimit = limit.coerceIn(1, 20)
         val startTime = System.currentTimeMillis()
-        logD("Executing fast InnerTube search for: \"$trimmed\" (limit: $targetLimit)")
+        val (hl, gl) = resolveClientLocale()
+        logD("Executing fast InnerTube search for: \"$trimmed\" (limit: $targetLimit, hl=$hl, gl=$gl)")
 
         try {
-            // Attempt 1: Fast song-filtered query
-            var candidates = executeInnerTubeQuery(trimmed, SONGS_FILTER_PARAM, targetLimit)
-            try {
-                Log.d("SearchDebug", "provider=InnerTube(SONGS_FILTER) query=\"$trimmed\" rawCount=${candidates.size} limit=$targetLimit first10=${candidates.take(10).map { "${it.title} [${it.channelTitle ?: "?"} | ${it.durationMs}ms]" }}")
-            } catch (_: Throwable) {}
+            var candidates = runTwoAttemptSearch(trimmed, targetLimit, hl, gl)
 
-            // Attempt 2: If 0 candidates returned, try broad query without params
-            if (candidates.isEmpty()) {
-                logD("Song-filtered query returned 0 candidates, attempting broad InnerTube query...")
-                candidates = executeInnerTubeQuery(trimmed, null, targetLimit)
-                try {
-                    Log.d("SearchDebug", "provider=InnerTube(BROAD) query=\"$trimmed\" rawCount=${candidates.size} limit=$targetLimit first10=${candidates.take(10).map { "${it.title} [${it.channelTitle ?: "?"} | ${it.durationMs}ms]" }}")
-                } catch (_: Throwable) {}
+            // Fallback to US/en only if localized request returned completely empty
+            if (candidates.isEmpty() && (gl != "US" || hl != "en")) {
+                logW("Localized InnerTube search (hl=$hl, gl=$gl) returned 0 candidates for \"$trimmed\"; falling back to hl=en, gl=US")
+                candidates = runTwoAttemptSearch(trimmed, targetLimit, hl = "en", gl = "US")
             }
 
             val elapsed = System.currentTimeMillis() - startTime
@@ -92,14 +145,46 @@ class InnerTubeYouTubeMusicSearchProvider(
         }
     }
 
-    private fun executeInnerTubeQuery(query: String, filterParams: String?, limit: Int): List<YouTubeCandidate> {
+    private fun runTwoAttemptSearch(
+        trimmed: String,
+        targetLimit: Int,
+        hl: String,
+        gl: String
+    ): List<YouTubeCandidate> {
+        // Attempt 1: Fast song-filtered query
+        val attempt1 = executeInnerTubeQuery(trimmed, SONGS_FILTER_PARAM, targetLimit, hl, gl)
+        try {
+            Log.d("SearchDebug", "provider=InnerTube(SONGS_FILTER) gl=$gl hl=$hl query=\"$trimmed\" rawCount=${attempt1.size} limit=$targetLimit first10=${attempt1.take(10).map { "${it.title} [${it.channelTitle ?: "?"} | ${it.durationMs}ms]" }}")
+        } catch (_: Throwable) {}
+
+        // Attempt 2: Run broad unfiltered query if <8 items or main title tokens missing, keeping Attempt 1 first
+        if (!shouldRunBroadRetry(trimmed, attempt1)) {
+            return attempt1.take(targetLimit)
+        }
+
+        logD("Running broad InnerTube retry (attempt1=${attempt1.size}) for \"$trimmed\"...")
+        val attempt2 = executeInnerTubeQuery(trimmed, null, targetLimit, hl, gl)
+        try {
+            Log.d("SearchDebug", "provider=InnerTube(BROAD) gl=$gl hl=$hl query=\"$trimmed\" rawCount=${attempt2.size} limit=$targetLimit first10=${attempt2.take(10).map { "${it.title} [${it.channelTitle ?: "?"} | ${it.durationMs}ms]" }}")
+        } catch (_: Throwable) {}
+
+        return mergeAndDedupeCandidates(attempt1, attempt2, targetLimit)
+    }
+
+    private fun executeInnerTubeQuery(
+        query: String,
+        filterParams: String?,
+        limit: Int,
+        hl: String,
+        gl: String
+    ): List<YouTubeCandidate> {
         val payload = JSONObject().apply {
             put("context", JSONObject().apply {
                 put("client", JSONObject().apply {
                     put("clientName", "WEB_REMIX")
                     put("clientVersion", "1.20240101.01.00")
-                    put("hl", "en")
-                    put("gl", "US")
+                    put("hl", hl)
+                    put("gl", gl)
                 })
             })
             put("query", query)

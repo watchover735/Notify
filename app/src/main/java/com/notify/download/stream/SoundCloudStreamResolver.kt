@@ -40,14 +40,13 @@ class SoundCloudStreamResolver(
         expectedArtist: String? = null
     ): Result<ResolvedStream> = withContext(Dispatchers.IO) {
         val trimmedQuery = query.trim()
-        val sanitizedQuery = ResolvedStreamProviderChain.sanitizeArtist(trimmedQuery) ?: trimmedQuery
         val sanitizedExpectedArtist = ResolvedStreamProviderChain.sanitizeArtist(expectedArtist)
-        if (sanitizedQuery.isBlank()) {
+        if (trimmedQuery.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("Empty query for SoundCloud"))
         }
 
         val start = System.currentTimeMillis()
-        Log.i(TAG, "SOUNDCLOUD_ATTEMPT_START query=\"$sanitizedQuery\"")
+        Log.i(TAG, "SOUNDCLOUD_ATTEMPT_START query=\"$trimmedQuery\"")
 
         val token = authRepository?.getCurrentAccessToken()
         if (token.isNullOrBlank()) {
@@ -59,7 +58,7 @@ class SoundCloudStreamResolver(
         try {
             withTimeout(timeoutMs) {
                 val payload = JSONObject().apply {
-                    put("query", sanitizedQuery)
+                    put("query", trimmedQuery)
                     if (!videoId.isNullOrBlank()) {
                         put("videoId", videoId)
                     }

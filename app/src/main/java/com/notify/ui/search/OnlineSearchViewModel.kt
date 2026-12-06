@@ -126,7 +126,7 @@ class OnlineSearchViewModel(
 
     companion object {
         private const val TAG = "OnlineSearchVM"
-        private const val SEARCH_LIMIT = 5
+        internal const val SEARCH_LIMIT = 15
         private const val INNERTUBE_TIMEOUT_MS = 8_000L
         private const val FALLBACK_TIMEOUT_MS = 25_000L
         private const val SLOW_WARNING_DELAY_MS = 3_000L
@@ -508,7 +508,9 @@ class OnlineSearchViewModel(
             if (roomCached != null) {
                 val isFresh = (now - roomCached.first().cachedAtEpochMs) < SearchHistoryDao.CACHE_TTL_MS
                 val cachedCandidates = roomCached.toYouTubeCandidates()
-                sessionCache.put(normalizedKey, cachedCandidates)
+                if (cachedCandidates.isNotEmpty()) {
+                    sessionCache.put(normalizedKey, cachedCandidates)
+                }
 
                 // Display cached results immediately regardless of freshness
                 if (requestId == currentRequestId) {
@@ -549,8 +551,10 @@ class OnlineSearchViewModel(
                 if (requestId != currentRequestId) return@launch
 
                 if (candidates != null) {
-                    sessionCache.put(normalizedKey, candidates)
-                    persistCandidatesToRoom(normalizedKey, candidates, now)
+                    if (candidates.isNotEmpty()) {
+                        sessionCache.put(normalizedKey, candidates)
+                        persistCandidatesToRoom(normalizedKey, candidates, now)
+                    }
                     recordSearchHistory(trimmed, normalizedKey)
                     _uiState.value = if (candidates.isEmpty()) {
                         OnlineSearchUiState.Empty(trimmed)
@@ -582,7 +586,7 @@ class OnlineSearchViewModel(
         viewModelScope.launch {
             try {
                 val candidates = fetchCandidatesFromNetwork(displayQuery, normalizedKey, originalRequestId)
-                if (candidates != null) {
+                if (candidates != null && candidates.isNotEmpty()) {
                     val now = System.currentTimeMillis()
                     sessionCache.put(normalizedKey, candidates)
                     persistCandidatesToRoom(normalizedKey, candidates, now)
@@ -714,6 +718,7 @@ class OnlineSearchViewModel(
     }
 
     private fun persistCandidatesToRoom(normalizedKey: String, candidates: List<YouTubeCandidate>, nowMs: Long) {
+        if (candidates.isEmpty()) return
         viewModelScope.launch {
             try {
                 val entities = candidates.toCacheEntities(normalizedKey, nowMs)
